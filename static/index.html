@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Перегляд HLS-потоку (Практична робота №8)</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            margin: 20px;
+            background-color: #f4f6f8;
+            color: #222;
+        }
+
+        h2 {
+            margin-top: 0;
+            border-bottom: 2px solid #ccc;
+            padding-bottom: 8px;
+            font-size: 20px;
+        }
+
+        .container {
+            display: flex;
+            gap: 20px;
+            margin-top: 15px;
+            align-items: flex-start;
+        }
+
+        .panel {
+            background: #fff;
+            border: 1px solid #dcdcdc;
+            padding: 16px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+        }
+
+        .player-panel {
+            flex: 3;
+        }
+
+        .info-panel {
+            flex: 2;
+        }
+
+        video {
+            width: 100%;
+            background: #000;
+            display: block;
+        }
+
+        .status-line {
+            margin: 12px 0 10px;
+            font-size: 14px;
+        }
+
+        .status-badge {
+            font-weight: bold;
+            padding: 2px 6px;
+            border: 1px solid #999;
+            background: #eee;
+        }
+
+        .status-connected {
+            background: #d4edda;
+            color: #155724;
+            border-color: #c3e6cb;
+        }
+
+        .status-disconnected {
+            background: #f8d7da;
+            color: #721c24;
+            border-color: #f5c6cb;
+        }
+
+        table.metrics-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-bottom: 12px;
+        }
+
+        table.metrics-table th, table.metrics-table td {
+            border: 1px solid #ddd;
+            padding: 7px 10px;
+            text-align: left;
+            font-size: 13px;
+        }
+
+        table.metrics-table th {
+            background: #f9f9f9;
+            width: 45%;
+        }
+
+        .log-box {
+            width: 100%;
+            height: 230px;
+            border: 1px solid #ccc;
+            background: #fafafa;
+            font-family: Consolas, monospace;
+            font-size: 12px;
+            padding: 8px;
+            box-sizing: border-box;
+            overflow-y: scroll;
+            white-space: pre-wrap;
+        }
+
+        button {
+            padding: 6px 14px;
+            border: 1px solid #999;
+            background: #e9ecef;
+            cursor: pointer;
+            font-size: 13px;
+            margin-bottom: 10px;
+        }
+
+        button:hover {
+            background: #dde2e6;
+        }
+
+        .hint {
+            font-size: 12px;
+            color: #666;
+            margin-top: 10px;
+        }
+
+        code {
+            background: #f0f0f0;
+            padding: 1px 4px;
+        }
+    </style>
+</head>
+<body>
+<h2>Відтворення адаптивного HLS-потоку</h2>
+
+<div class="container">
+    <div class="panel player-panel">
+        <video id="video" controls muted playsinline></video>
+
+        <div class="status-line">
+            Стан плеєра: <span id="status" class="status-badge status-disconnected">очікування маніфесту</span>
+            <span id="error" style="color:#a00; margin-left:10px;"></span>
+        </div>
+
+        <button id="play">Почати відтворення</button>
+        <div class="hint">
+            Потік: <code>http://localhost:8080/hls/playlist.m3u8</code>.
+            Маніфест віддається з <code>Cache-Control: no-cache</code>, сегменти — з
+            <code>max-age=3600</code>.
+        </div>
+    </div>
+
+    <div class="panel info-panel">
+        <table class="metrics-table">
+            <tr><th>Роздільність кадру</th><td id="resolution">—</td></tr>
+            <tr><th>Поточна позиція</th><td id="position">0.0 с</td></tr>
+            <tr><th>Завантажено в буфер</th><td id="buffered">0.0 с</td></tr>
+            <tr><th>Сегментів отримано</th><td id="segments">0</td></tr>
+            <tr><th>Останній сегмент</th><td id="last-fragment">—</td></tr>
+        </table>
+
+        <div class="log-box" id="log"></div>
+        <div class="hint">
+            Події hls.js: завантаження маніфесту, рівнів якості та медіасегментів.
+            Ті самі запити дублюються в консолі Go-сервера рядками <code>[HTTP]</code>.
+        </div>
+    </div>
+</div>
+
+<script src="hls.min.js"></script>
+<script>
+    const video = document.getElementById('video');
+    const statusBadge = document.getElementById('status');
+    const errorLabel = document.getElementById('error');
+    const logBox = document.getElementById('log');
+    const segmentsLabel = document.getElementById('segments');
+    const lastFragmentLabel = document.getElementById('last-fragment');
+
+    let segmentsLoaded = 0;
+    let hls = null;
+
+    function log(message) {
+        const now = new Date().toLocaleTimeString('uk-UA');
+        logBox.textContent += `[${now}] ${message}\n`;
+        logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    function setStatus(text, connected) {
+        statusBadge.textContent = text;
+        statusBadge.className = 'status-badge ' + (connected ? 'status-connected' : 'status-disconnected');
+    }
+
+    function startPlayback() {
+        statusBadge.textContent = 'завантаження маніфесту';
+        errorLabel.textContent = '';
+
+        if (window.Hls && Hls.isSupported()) {
+            hls = new Hls({ maxBufferLength: 12 });
+            hls.loadSource('/hls/playlist.m3u8');
+            hls.attachMedia(video);
+
+            hls.on(Hls.Events.MANIFEST_PARSED, function (event, data) {
+                setStatus('маніфест розібрано', true);
+                log(`MANIFEST_PARSED: рівнів якості — ${data.levels.length}`);
+                video.play().catch(function () {
+                    log('Автовідтворення заблоковане браузером, натисніть кнопку ще раз');
+                });
+            });
+
+            hls.on(Hls.Events.LEVEL_LOADED, function (event, data) {
+                log(`LEVEL_LOADED: плейлист, сегментів у списку — ${data.details.fragments.length}`);
+            });
+
+            hls.on(Hls.Events.FRAG_LOADED, function (event, data) {
+                segmentsLoaded++;
+                segmentsLabel.textContent = segmentsLoaded;
+                const frag = data.frag;
+                // hls.js у різних версіях віддає розмір або в payload,
+                // або в статистиці фрагмента — беремо те, що є.
+                const stats = frag.stats || {};
+                const size = stats.total || (data.payload ? data.payload.byteLength : 0);
+                lastFragmentLabel.textContent =
+                    `#${frag.sn}, ${frag.duration.toFixed(1)} с, ${size} байт`;
+                log(`FRAG_LOADED: #${frag.sn} (${frag.duration.toFixed(1)} с, ${size} байт)`);
+            });
+
+            hls.on(Hls.Events.ERROR, function (event, data) {
+                if (!data.fatal) {
+                    return;
+                }
+                setStatus('помилка відтворення', false);
+                errorLabel.textContent = data.details;
+                log(`ERROR: ${data.type}/${data.details}`);
+            });
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+            video.src = '/hls/playlist.m3u8';
+            video.addEventListener('loadedmetadata', function () {
+                setStatus('нативний HLS (Safari)', true);
+                video.play();
+            });
+        } else {
+            setStatus('HLS не підтримується', false);
+            errorLabel.textContent = 'Браузер не підтримує MSE і не має нативного HLS';
+            return;
+        }
+
+        video.addEventListener('playing', function () {
+            setStatus('відтворення', true);
+        });
+
+        video.addEventListener('timeupdate', function () {
+            document.getElementById('position').textContent = video.currentTime.toFixed(1) + ' с';
+            if (video.videoWidth) {
+                document.getElementById('resolution').textContent =
+                    video.videoWidth + '×' + video.videoHeight;
+            }
+            if (video.buffered.length) {
+                const end = video.buffered.end(video.buffered.length - 1);
+                document.getElementById('buffered').textContent = end.toFixed(1) + ' с';
+            }
+        });
+    }
+
+    document.getElementById('play').addEventListener('click', startPlayback);
+    log('Сторінку завантажено, hls.js ' + (window.Hls ? Hls.version : 'не знайдено'));
+</script>
+</body>
+</html>
